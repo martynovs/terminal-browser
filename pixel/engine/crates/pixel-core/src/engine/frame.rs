@@ -123,7 +123,7 @@ impl Engine {
             self.backend.idle()?;
         }
         let active = self.comp.active_views();
-        let work: Vec<(usize, bool)> = active
+        let mut work: Vec<(usize, bool)> = active
             .iter()
             .filter_map(|&i| {
                 let view = &self.comp.views[i];
@@ -139,6 +139,11 @@ impl Engine {
         }
         let cpu = crate::profiler::cpu_us();
         crate::image_cache::begin_frame();
+        for &i in &active {
+            if self.comp.views[i].tree.refresh_changed_images() && !work.iter().any(|&(at, _)| at == i) {
+                work.push((i, false));
+            }
+        }
         crate::profiler::span("frame", || -> io::Result<()> {
             let start = Instant::now();
             let interval = self.frame_interval();

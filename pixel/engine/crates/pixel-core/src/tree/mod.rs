@@ -557,6 +557,9 @@ pub struct Tree {
     modals: HashSet<NodeId>,
     scrollables: HashSet<NodeId>,
     line_inputs: HashSet<NodeId>,
+    images: HashSet<NodeId>,
+    mounted_images: HashSet<NodeId>,
+    image_turn: usize,
     lists: HashSet<NodeId>,
     pending_lists: HashSet<NodeId>,
     stick_changes: Vec<(NodeId, bool)>,
@@ -588,6 +591,8 @@ pub(crate) struct PaintedSelection {
     pub ranges: Vec<(NodeId, std::ops::Range<usize>)>,
     pub blocks: Vec<(NodeId, Vec<PxRect>, Color)>,
 }
+
+const IMAGE_CHECKS_PER_FRAME: usize = 16;
 
 pub(crate) struct Repaint {
     pub nodes: HashSet<NodeId>,
@@ -635,6 +640,9 @@ impl Tree {
             modals: HashSet::new(),
             scrollables: HashSet::new(),
             line_inputs: HashSet::new(),
+            images: HashSet::new(),
+            mounted_images: HashSet::new(),
+            image_turn: 0,
             lists: HashSet::new(),
             pending_lists: HashSet::new(),
             stick_changes: Vec::new(),
@@ -874,6 +882,10 @@ impl Tree {
         if self.node(id).input.as_ref().is_some_and(|state| state.lines) {
             self.line_inputs.insert(id);
         }
+        if self.node(id).image.is_some() {
+            self.images.insert(id);
+            self.mounted_images.insert(id);
+        }
         if self.node(id).style.layout == Layout::List {
             self.lists.insert(id);
         }
@@ -983,6 +995,8 @@ impl Tree {
             self.mark_parents.remove(&id);
             self.scrollables.remove(&id);
             self.line_inputs.remove(&id);
+            self.images.remove(&id);
+            self.mounted_images.remove(&id);
             self.lists.remove(&id);
             self.hover_styled.remove(&id);
             self.repaint.remove(&id);
@@ -1256,6 +1270,15 @@ impl Tree {
         } else {
             self.line_inputs.remove(&id);
         }
+        if self.node(id).image.is_some() {
+            self.images.insert(id);
+            if image_changed {
+                self.mounted_images.insert(id);
+            }
+        } else {
+            self.images.remove(&id);
+            self.mounted_images.remove(&id);
+        }
         if list {
             self.lists.insert(id);
         } else {
@@ -1463,6 +1486,55 @@ impl Tree {
     pub fn invalidate_surface(&mut self, surface: u32) {
         let users: Vec<NodeId> = self.nodes().filter(|(_, node)| node.surface == Some(surface)).map(|(id, _)| id).collect();
         self.repaint.extend(users);
+    }
+
+    pub fn refresh_changed_images(&mut self) -> bool {
+        let src = |tree: &Tree, id: NodeId| tree.get(id).and_then(|node| node.image.as_ref()).map(|image| image.src.clone());
+        let mut checked = HashSet::new();
+        let mut changed = HashSet::new();
+        for id in std::mem::take(&mut self.mounted_images) {
+            if let Some(src) = src(self, id)
+                && checked.insert(src.clone())
+                && crate::image_cache::refresh(&src) == Some(true)
+            {
+                changed.insert(src);
+            }
+        }
+        let shown: Vec<NodeId> = self.images.iter().copied().filter(|&id| self.get(id).is_some_and(|node| !node.visible.is_empty())).collect();
+        let mut stats = 0;
+        let mut looked = 0;
+        while stats < IMAGE_CHECKS_PER_FRAME && looked < shown.len() {
+            let id = shown[(self.image_turn + looked) % shown.len()];
+            looked += 1;
+            let Some(src) = src(self, id) else { continue };
+            if !checked.insert(src.clone()) {
+                continue;
+            }
+            match crate::image_cache::refresh(&src) {
+                Some(true) => {
+                    stats += 1;
+                    changed.insert(src);
+                }
+                Some(false) => stats += 1,
+                None => {}
+            }
+        }
+        if !shown.is_empty() {
+            self.image_turn = (self.image_turn + looked) % shown.len();
+        }
+        if changed.is_empty() {
+            return false;
+        }
+        let users: Vec<NodeId> = self
+            .images
+            .iter()
+            .copied()
+            .filter(|&id| self.get(id).and_then(|node| node.image.as_ref()).is_some_and(|image| changed.contains(&image.src)))
+            .collect();
+        self.reshaped.extend(users.iter().copied());
+        self.repaint.extend(users);
+        self.needs_layout = true;
+        true
     }
 
     pub fn invalidate_images(&mut self, landed: bool) {
